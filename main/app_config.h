@@ -31,9 +31,11 @@ typedef struct {
     bool from_sd;           // true if any value came from the SD card
 } app_config_t;
 
-// Reads the config once. Safe to call before or after the SD card is mounted;
-// if the card/file is absent or invalid, compiled defaults are used and the
-// function still succeeds.
+// Reads the config once. Safe to call before or after the SD card is mounted.
+// On a successful SD read the settings are also mirrored into NVS; if the
+// card/file is absent or invalid on a later boot, that saved copy is used
+// instead of falling straight back to compiled defaults. The function always
+// succeeds.
 void app_config_load(void);
 
 const app_config_t *app_config_get(void);

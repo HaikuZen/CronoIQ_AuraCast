@@ -7,6 +7,8 @@
 #include "esp_log.h"
 #include "cJSON.h"
 #include "sdcard.h"
+#include "nvs.h"
+#include "nvs_flash.h"
 
 // ---------------------------------------------------------------------------
 // Compiled-in defaults (used when the SD card / config.json is missing).
@@ -29,6 +31,12 @@
 #define DEF_TG_LOCALITY    ""
 
 #define CONFIG_PATH  SDCARD_MOUNT_POINT "/config.json"
+
+// Whatever app_config_load() last read off the SD card is mirrored into NVS,
+// so a boot with no SD card (or a failed mount) can fall back to the last
+// known-good settings instead of dropping straight to compiled defaults.
+#define NVS_NAMESPACE "app_cfg"
+#define NVS_KEY       "cfg"
 
 static const char *TAG = "app_config";
 static app_config_t s_cfg;
@@ -157,25 +165,83 @@ static bool apply_json(app_config_t *c, const char *json)
     return touched;
 }
 
+static void nvs_init_once(void)
+{
+    esp_err_t err = nvs_flash_init();
+    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        ESP_ERROR_CHECK(nvs_flash_init());
+    }
+}
+
+static void save_to_nvs(const app_config_t *c)
+{
+    nvs_handle_t h;
+    if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h) != ESP_OK) {
+        return;
+    }
+    esp_err_t err = nvs_set_blob(h, NVS_KEY, c, sizeof(*c));
+    if (err == ESP_OK) {
+        err = nvs_commit(h);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "failed to save config to NVS: %s", esp_err_to_name(err));
+    }
+    nvs_close(h);
+}
+
+// Only accepts a blob whose size still matches app_config_t -- a struct
+// layout change between firmware versions just falls through to defaults
+// instead of reinterpreting stale bytes.
+static bool load_from_nvs(app_config_t *c)
+{
+    nvs_handle_t h;
+    if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &h) != ESP_OK) {
+        return false;
+    }
+    app_config_t tmp;
+    size_t len = sizeof(tmp);
+    esp_err_t err = nvs_get_blob(h, NVS_KEY, &tmp, &len);
+    nvs_close(h);
+    if (err != ESP_OK || len != sizeof(tmp)) {
+        return false;
+    }
+    *c = tmp;
+    return true;
+}
+
 void app_config_load(void)
 {
     set_defaults(&s_cfg);
+    nvs_init_once();
 
-    if (sdcard_mount() != ESP_OK) {
-        ESP_LOGW(TAG, "no SD card — using compiled defaults");
-        return;
-    }
-    char *json = read_file(CONFIG_PATH);
-    if (!json) {
-        ESP_LOGW(TAG, "%s not found — using compiled defaults", CONFIG_PATH);
-        return;
-    }
-    bool touched = apply_json(&s_cfg, json);
-    free(json);
+    const char *source = "defaults";
+    bool loaded_from_sd = false;
 
-    s_cfg.from_sd = touched;
+    if (sdcard_mount() == ESP_OK) {
+        char *json = read_file(CONFIG_PATH);
+        if (json) {
+            loaded_from_sd = apply_json(&s_cfg, json);
+            free(json);
+        } else {
+            ESP_LOGW(TAG, "%s not found", CONFIG_PATH);
+        }
+    } else {
+        ESP_LOGW(TAG, "no SD card");
+    }
+
+    if (loaded_from_sd) {
+        s_cfg.from_sd = true;
+        save_to_nvs(&s_cfg);
+        source = "SD";
+    } else if (load_from_nvs(&s_cfg)) {
+        source = "NVS (saved from a previous SD read)";
+    } else {
+        ESP_LOGW(TAG, "nothing on SD and nothing saved in NVS — using compiled defaults");
+    }
+
     ESP_LOGI(TAG, "config: source=%s provider=%s location=%s days=%d metric=%d tz=%s",
-             touched ? "SD" : "defaults", s_cfg.provider, s_cfg.location,
+             source, s_cfg.provider, s_cfg.location,
              s_cfg.forecast_days, s_cfg.units_metric, s_cfg.tz);
     ESP_LOGI(TAG, "wifi ssid=\"%s\" key=%s", s_cfg.wifi_ssid,
              s_cfg.weather_key[0] ? "set" : "empty");
