@@ -42,7 +42,8 @@ Setup
 
         python3 telegram_cml_bridge.py --api-id 123456 --api-hash abcdef0123456789abcdef0123456789
 
-    This creates cml_bridge.session next to the script. Future runs reuse
+    This creates cml_bridge.session next to the script (always there, whatever
+    the working directory). Future runs reuse
     it silently -- no more prompts. Treat that .session file like a
     password: anyone with it can act as your Telegram account. Don't commit
     it, don't share it.
@@ -80,6 +81,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import os
+import sys
 import time
 
 from aiohttp import web
@@ -89,7 +91,10 @@ CML_BOT = "CML_robot"
 SEND_GAP_S = 0.8          # pause between "/realtime" and the locality message
 REPLY_TIMEOUT_S = 12      # must stay comfortably under weather_http_get()'s 15s
 POLL_INTERVAL_S = 1.5
-SESSION_NAME = "cml_bridge"
+RECONNECT_DELAY_S = 15    # between reconnect attempts while Telegram is unreachable
+# Absolute path next to this script, so the login is found no matter which
+# working directory an init script / cron / watchdog starts us from.
+SESSION_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cml_bridge")
 
 client: "TelegramClient | None" = None
 bridge_token = os.environ.get("BRIDGE_TOKEN", "")
@@ -97,6 +102,8 @@ bridge_token = os.environ.get("BRIDGE_TOKEN", "")
 
 async def fetch_realtime(locality: str) -> str:
     assert client is not None
+    if not client.is_connected():
+        raise ConnectionError("not connected to Telegram (reconnecting)")
     entity = await client.get_entity(CML_BOT)
 
     since = time.time()
@@ -126,7 +133,10 @@ async def handle_realtime(request: web.Request) -> web.Response:
         return web.json_response({"ok": False, "error": "missing ?locality="}, status=400)
 
     try:
-        text = await fetch_realtime(locality)
+        # Hard cap: a half-dead connection must not hold the ESP32's request
+        # past its own 15 s client timeout.
+        text = await asyncio.wait_for(fetch_realtime(locality),
+                                      REPLY_TIMEOUT_S + SEND_GAP_S + 1)
         return web.json_response({"ok": True, "text": text})
     except Exception as exc:  # noqa: BLE001 - report any failure to the caller
         print(f"[telegram_cml_bridge] /realtime?locality={locality!r} failed: {exc}")
@@ -147,7 +157,16 @@ async def main() -> None:
     args = ap.parse_args()
 
     global client
-    client = TelegramClient(SESSION_NAME, args.api_id, args.api_hash)
+    # connection_retries=-1: retry forever instead of the default 5, which made
+    # Telethon give up (and the script crash) after ~30 s of network outage.
+    client = TelegramClient(SESSION_PATH, args.api_id, args.api_hash,
+                            connection_retries=-1, retry_delay=RECONNECT_DELAY_S,
+                            auto_reconnect=True)
+    await client.connect()
+    if not await client.is_user_authorized():
+        if not sys.stdin.isatty():
+            sys.exit(f"[telegram_cml_bridge] no valid login in {SESSION_PATH}.session -- "
+                     "run this script once interactively (in a terminal) to log in.")
     await client.start()  # prompts for phone/code/2FA only when there's no session yet
     me = await client.get_me()
     print(f"[telegram_cml_bridge] logged in as {me.first_name} (id {me.id})")
@@ -165,7 +184,19 @@ async def main() -> None:
     await site.start()
     print(f"[telegram_cml_bridge] listening on http://{args.host}:{args.port}")
 
-    await client.run_until_disconnected()
+    # Belt and braces: if Telethon still drops out, reconnect instead of exiting
+    # (the HTTP server keeps running and returns 504 meanwhile).
+    while True:
+        try:
+            await client.run_until_disconnected()
+        except (ConnectionError, OSError) as exc:
+            print(f"[telegram_cml_bridge] Telegram connection lost: {exc}")
+        await asyncio.sleep(RECONNECT_DELAY_S)
+        try:
+            await client.connect()
+            print("[telegram_cml_bridge] reconnected to Telegram")
+        except (ConnectionError, OSError) as exc:
+            print(f"[telegram_cml_bridge] reconnect failed: {exc}")
 
 
 if __name__ == "__main__":
